@@ -1,14 +1,5 @@
-"""
-Dashboard Prakiraan Kondisi Laut untuk Nelayan  (Streamlit, tampilan ramah HP)
-
-Jalankan:   streamlit run dashboard_nelayan.py
-Butuh   :   pip install streamlit plotly pandas numpy
-
-Sumber data : 2 CSV prediksi holdout gabungan semua zona (SST = ARIMAX, Chl-a = XGBoost)
-Kolom dipakai: zona_id, tanggal_terbit, horizon (1..4), target_date, y_pred (+ target, model bila ada)
-Tampilan    : 3 peta (Potensi, SST, Chl-a) per WPP; pilih tanggal terbit lalu +1..+4 minggu.
-"""
 import glob
+import io
 import math
 import os
 import re
@@ -16,23 +7,19 @@ import re
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 
-# =====================================================================================
-# 1. KONFIGURASI  (EDIT DI SINI)
-# =====================================================================================
-# 2 CSV prediksi holdout (gabungan semua zona). Boleh diisi path FILE .csv, atau path FOLDER:
-# kalau folder, dipakai file "prediksi_holdout*.csv" di dalamnya (yang terbaru jika ada beberapa).
-SST_PATH  = r"prediksi_holdout_2025_arimax_mingguan_FULL.csv"      # ARIMAX, SST
-CHLA_PATH = r"prediksi_holdout_2025_xgboost_mingguan_log_FULL.csv"    # XGBoost, Chl-a
+SST_PATH  = r"prediksi_holdout_2025_arimax_mingguan_FULL.csv"      
+CHLA_PATH = r"prediksi_holdout_2025_xgboost_mingguan_log_FULL.csv"    
+
+HISTORI_MINGGUAN_CSV = "weekly_timeseries_subzona_saring.csv"
 
 KKP_CSV = "Data KKP Hasil Tangkap Tahunan 2019-2024 - Copy.csv"
 
-# Koordinat di zona_id (mis. "WPP712_-7.25_106.25") = titik "pusat" sel 0,5° atau "kiri_bawah"?
-# CEK sekali: kalau semua angkanya berakhiran .25/.75 -> pusat; kalau .0/.5 -> kiri_bawah.
 ZONA_TITIK = "pusat"
-UKURAN_SEL = 0.5                 # derajat
-COORD_CSV = None                 # opsional: CSV (zona_id, lat, lon) jika zona_id tidak memuat koordinat
+UKURAN_SEL = 0.5                 
+COORD_CSV = None                 
 
 HORIZON_MAKS = 4
 NAMA_WPP = {
@@ -41,23 +28,6 @@ NAMA_WPP = {
     718: "WPP-RI-718",
 }
 
-# =====================================================================================
-# 2. AMBANG BATAS KLASIFIKASI POTENSI (HARDCODE)
-# =====================================================================================
-# Skor tiap variabel: 3 = optimum, 2 = toleransi, 1 = di luar.  Total = skor SST + skor Chl-a.
-#   total 6      -> TINGGI   (SST dan Chl-a sama-sama optimum)
-#   total 4 - 5  -> SEDANG
-#   total 2 - 3  -> RENDAH
-#
-# BATAS OPTIMUM (dari paper, utamanya ikan pelagis kecil & TCT di perairan Indonesia):
-#   SST 28-30 °C ; Chl-a 0,3-2,5 mg/m3   -> [R1] Prayitno dkk. 2021 (mengutip Rasyid 2010; Wicaksono 2017)
-#   SST 29-30 °C ; Chl-a > 0,2 mg/m3     -> [R2] Kunarso 2005 (dikutip sumber sekunder)
-#   SST >= 28,0 ; Chl-a > 0,22 mg/m3     -> [R7] "Standard Oceanographic Threshold" (jurnal ilmudata)
-#   SST 29-30 ; Chl-a > 0,25 (TCT)       -> [R3] Balitbang KKP, Sulawesi Barat
-#   Chl-a < 5 mg/m3 dianggap "aman"      -> [R9] Prihartanto 2009 dlm Prianto dkk. 2013 (via R1)
-# BATAS TOLERANSI (27-28 & 30-31 °C ; 0,2-0,3 & 2,5-5 mg/m3) adalah KEPUTUSAN SAYA yang melonggarkan
-# batas optimum satu "langkah" supaya ada kelas Sedang; BUKAN angka baku dari satu paper -> sesuaikan
-# kalau pembimbing/kamu punya rujukan lain.
 SST_OPTIMUM = (28.0, 30.0)
 SST_TOLERANSI = (27.0, 31.0)
 CHL_OPTIMUM = (0.3, 2.5)
@@ -78,28 +48,18 @@ REFERENSI = {
     "R9": "Prihartanto (2009) dalam Prianto dkk. (2013), via R1 – Chl-a <5 mg/m³ tergolong aman.",
 }
 
-# =====================================================================================
-# 3. KISARAN OPTIMUM PER JENIS IKAN  (dicocokkan ke nama "Jenis Ikan" di data KKP)
-# =====================================================================================
-# (kata kunci, sst (lo,hi)|None, chl (lo,hi)|None, rujukan)   None pada lo/hi = tanpa batas
-# Jenis ikan KKP yang TIDAK cocok dengan kata kunci mana pun (ikan dasar/karang, krustasea, dst.)
-# tidak punya kisaran SST/Chl-a dari rujukan yang saya temukan -> TIDAK dipakai untuk menebak.
-# Urutan penting: kata kunci yang lebih spesifik di atas.
 SPESIES_DB = [
-    (["TUNA MATA BESAR"], None, None, []),                                   # belum ada angka rujukan
+    (["TUNA MATA BESAR"], None, None, []),                                   
     (["TUNA SIRIP KUNING", "MADIDIHANG"], (29.0, 30.0), None, ["R5"]),
-    (["CAKALANG"], (28.0, 29.5), None, ["R4", "R8"]),                        # gabungan R4 (28-29) & R8 (29-29,5)
+    (["CAKALANG"], (28.0, 29.5), None, ["R4", "R8"]),                        
     (["TONGKOL"], (29.0, 30.0), (0.25, None), ["R3"]),
     (["TERI"], (29.0, 30.0), (0.7, None), ["R6"]),
     (["LAYANG", "KEMBUNG", "TEMBANG", "SELAR", "LEMURU", "SIRO", "BANYAR", "BENTONG"],
-     (28.0, 30.0), (0.3, 2.5), ["R1", "R2"]),                                # kisaran umum pelagis kecil
+     (28.0, 30.0), (0.3, 2.5), ["R1", "R2"]),                                
 ]
-KKP_TOP_N = 25          # jumlah jenis ikan teratas (volume 2019-2024) per WPP yang dipertimbangkan
+KKP_TOP_N = 25          
 MAKS_IKAN_HOVER = 3
 
-# =====================================================================================
-# 4. UTIL
-# =====================================================================================
 BULAN = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
 _RE_ZONA = re.compile(r"^\s*(?:WPP)?(\d{3})_(-?\d+(?:\.\d+)?)_(-?\d+(?:\.\d+)?)\s*$", re.I)
 _MAP = "map" if hasattr(go, "Choroplethmap") else "mapbox"
@@ -135,14 +95,10 @@ def dalam(x, r) -> bool:
     return (lo is None or x >= lo) and (hi is None or x <= hi)
 
 
-# =====================================================================================
-# 5. LOAD DATA
-# =====================================================================================
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def _resolve(path: str):
-    """Path relatif dicoba dari folder kerja DAN dari folder file .py ini. Terima gaya Windows / Linux."""
     p = os.path.normpath(path.replace("\\", "/"))
     for c in (p, os.path.join(_HERE, p)):
         if os.path.exists(c):
@@ -167,16 +123,16 @@ def _cari_csv(path: str):
 def muat_prediksi(path: str, var: str, sig: float):
     kolom = {"zona_id", "tanggal_terbit", "horizon", "target_date", "y_pred", "target", "model"}
     df = pd.read_csv(path, usecols=lambda c: c in kolom, dtype={"zona_id": str})
-    if "target" in df.columns:                                   # jaga-jaga kalau file memuat SST & Chl-a
+    if "target" in df.columns:                                   
         df = df[df["target"].astype(str).str.lower().str.contains(var)]
     model = str(df["model"].iloc[0]) if "model" in df.columns and len(df) else "?"
-    if df["y_pred"].dtype == object:                             # desimal koma (ekspor Excel lokal)
+    if df["y_pred"].dtype == object:                             
         df["y_pred"] = df["y_pred"].astype(str).str.replace(",", ".", regex=False)
     df["y_pred"] = pd.to_numeric(df["y_pred"], errors="coerce")
     df["horizon"] = pd.to_numeric(df["horizon"], errors="coerce")
-    df = df[(df["horizon"] >= 1) & (df["horizon"] <= HORIZON_MAKS)].copy()   # baris celah (<=0) dibuang
+    df = df[(df["horizon"] >= 1) & (df["horizon"] <= HORIZON_MAKS)].copy()   
     df["horizon"] = df["horizon"].astype(int)
-    for c in ("tanggal_terbit", "target_date"):                  # ISO atau format Excel bulan/tanggal/tahun
+    for c in ("tanggal_terbit", "target_date"):                  
         df[c] = pd.to_datetime(df[c], format="mixed", dayfirst=False).dt.normalize()
     df = df.drop_duplicates(["zona_id", "tanggal_terbit", "horizon"], keep="last")
     return df[["zona_id", "tanggal_terbit", "horizon", "target_date", "y_pred"]].rename(columns={"y_pred": "nilai"}), model
@@ -210,7 +166,6 @@ def buat_geojson(zona: pd.DataFrame) -> dict:
 
 @st.cache_data
 def muat_kkp(path: str) -> dict:
-    """wpp -> daftar kandidat ikan (punya kisaran SST/Chl-a dari rujukan) urut volume tangkapan."""
     path = _resolve(path)
     if path is None:
         return {}
@@ -234,9 +189,6 @@ def muat_kkp(path: str) -> dict:
     return out
 
 
-# =====================================================================================
-# 6. KLASIFIKASI & HOVER
-# =====================================================================================
 def _skor(x, opt, tol):
     x = np.asarray(x, float)
     s = np.where((x >= opt[0]) & (x <= opt[1]), 3, np.where((x >= tol[0]) & (x <= tol[1]), 2, 1))
@@ -273,9 +225,6 @@ def susun_hover(r, kkp, fokus: str) -> str:
     return "<br>".join(baris)
 
 
-# =====================================================================================
-# 7. PETA
-# =====================================================================================
 def _view(zona_w):
     lat0, lat1, lon0, lon1 = zona_w.lat.min(), zona_w.lat.max(), zona_w.lon.min(), zona_w.lon.max()
     span_lon, span_lat = max(lon1 - lon0 + 1.5, 1.5), max(lat1 - lat0 + 1.5, 1.5)
@@ -307,7 +256,6 @@ def buat_peta(df, geo, jenis, zona_w, kkp, rng_sst):
             ticks = [0.1, 0.3, 1, 3]
             cb = dict(title=dict(text="Klorofil-a (mg/m³)", side="top"),
                       tickvals=[math.log10(t) for t in ticks], ticktext=[str(t).replace(".", ",") for t in ticks])
-        # Turbo: biru gelap (dingin/rendah) -> cyan -> hijau -> kuning -> oranye -> merah gelap (panas/tinggi)
         tr = _CHORO(z=z, zmin=zmin, zmax=zmax, colorscale="Turbo", showscale=True,
                     colorbar=dict(orientation="h", x=0.5, xanchor="center", y=-0.03, yanchor="top",
                                   len=0.92, thickness=12, **cb), **common)
@@ -323,13 +271,10 @@ def tampil(fig):
     cfg = {"displayModeBar": False, "scrollZoom": False}
     try:
         st.plotly_chart(fig, width="stretch", config=cfg, theme=None)
-    except TypeError:                                         # Streamlit versi lama
+    except TypeError:                                         
         st.plotly_chart(fig, use_container_width=True, config=cfg, theme=None)
 
 
-# =====================================================================================
-# 8. APLIKASI
-# =====================================================================================
 CSS = """
 <style>
 .block-container {padding: .8rem .8rem 2.5rem .8rem; max-width: 760px;}
@@ -342,14 +287,124 @@ footer {visibility: hidden;}
 """
 
 
+@st.cache_data(show_spinner="Menghitung pola mingguan…")
+def muat_pola_mingguan(sumber, versi_file=None):
+    kolom = ["zona_id", "week", "sst_weekly_mean", "chla_weekly_mean"]
+    berkas = io.BytesIO(sumber) if isinstance(sumber, bytes) else sumber
+    df = pd.read_csv(berkas, usecols=kolom, dtype={"zona_id": "string"})
+    df = df.rename(columns={"sst_weekly_mean": "sst", "chla_weekly_mean": "chl"})
+    tanggal = pd.to_datetime(df["week"], errors="coerce", format="mixed")
+    akhir = tanggal.dt.to_period("W-SUN").dt.end_time.dt.normalize()
+    df = df.assign(akhir=akhir).dropna(subset=["akhir", "zona_id"])
+    df = df[df.akhir.dt.year.between(2014, 2024)].copy()
+    df["zona_id"] = df.zona_id.str.strip()
+    df = df[df.zona_id.ne("")].drop_duplicates(["zona_id", "akhir"], keep="last")
+    iso = df.akhir.dt.isocalendar()
+    df["tahun"] = iso.year.astype(int)
+    df["minggu"] = iso.week.astype(int)
+    df = df[df.tahun.between(2014, 2024)]
+    for var in ("sst", "chl"):
+        df[var] = pd.to_numeric(df[var].astype("string").str.replace(",", ".", regex=False),
+                                errors="coerce").astype(float)
+        df.loc[~np.isfinite(df[var]), var] = np.nan
+    df.loc[df.chl < 0, "chl"] = np.nan
+    bobot = df.tahun - 2013
+    for var in ("sst", "chl"):
+        df["jumlah_" + var] = df[var] * bobot
+        df["bobot_" + var] = bobot.where(df[var].notna(), 0)
+        df["n_" + var] = df[var].notna().astype(int)
+    hasil = df.groupby(["zona_id", "minggu"], as_index=False).sum(numeric_only=True)
+    for var in ("sst", "chl"):
+        cukup = hasil["n_" + var] >= 2
+        hasil[var] = hasil["jumlah_" + var] / hasil["bobot_" + var].where(cukup)
+    return hasil[["zona_id", "minggu", "sst", "chl", "n_sst", "n_chl"]]
+
+
+def tampil_pola_mingguan():
+    st.subheader("Pola mingguan SST dan klorofil-a 2025")
+    st.caption("Setiap titik merangkum minggu ISO yang sama pada 2014–2024 di satu sub-zona. "
+               "Bobot meningkat dari 1 untuk 2014 hingga 11 untuk 2024. Setiap variabel "
+               "memakai sedikitnya dua tahun valid dan dibagi dengan jumlah bobot tahun yang terpakai.")
+    path = _resolve(HISTORI_MINGGUAN_CSV)
+    if path:
+        sumber, versi = path, os.path.getmtime(path)
+    else:
+        unggahan = st.file_uploader("Pilih CSV historis mingguan 2014–2024", type=["csv"],
+                                    help="Kolom: zona_id, week, sst_weekly_mean, chla_weekly_mean.")
+        if unggahan is None:
+            st.info(f"Gunakan {HISTORI_MINGGUAN_CSV} dari data latih mingguan, "
+                    "atau letakkan berkas itu di folder aplikasi.")
+            return
+        sumber, versi = unggahan.getvalue(), None
+    try:
+        pola = muat_pola_mingguan(sumber, versi)
+    except (ValueError, OSError) as exc:
+        st.error(f"CSV historis tidak dapat dibaca. Periksa kolom zona_id, week, "
+                 f"sst_weekly_mean, dan chla_weekly_mean. Detail: {exc}")
+        return
+
+    zona = muat_zona(tuple(sorted(pola.zona_id.unique())), COORD_CSV)
+    if zona.empty:
+        st.info("Tidak ada sub-zona dengan tanggal 2014–2024 dan koordinat yang dapat dipetakan.")
+        return
+    wpp = st.selectbox("Wilayah", sorted(zona.wpp.unique()), key="pola_wpp",
+                       format_func=lambda w: NAMA_WPP.get(w, f"WPP {w}"))
+    zona_w = zona[zona.wpp == wpp]
+    pilihan = st.selectbox("Sub-zona untuk grafik", sorted(zona_w.zona_id))
+    tanggal = pd.date_range("2025-01-01", "2025-12-31", freq="W-SUN")
+    kalender = pd.DataFrame({"tanggal": tanggal, "minggu": tanggal.isocalendar().week.to_numpy(dtype=int)})
+    seri = kalender.merge(pola[pola.zona_id == pilihan], how="left", on="minggu")
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.12)
+    for i, (var, label, warna) in enumerate([("sst", "SST (°C)", "#c05a21"),
+                                             ("chl", "Klorofil-a (mg/m³)", "#13795b")], start=1):
+        fig.add_trace(go.Scatter(x=seri.minggu, y=seri[var], name=label, mode="lines+markers",
+                                 line=dict(color=warna), marker=dict(size=4), connectgaps=False,
+                                 customdata=seri["n_" + var].fillna(0).astype(int),
+                                 hovertemplate=f"Minggu %{{x}} · {label}: %{{y:.3f}}<br>"
+                                               "%{customdata} tahun valid<extra></extra>"), row=i, col=1)
+        fig.update_yaxes(title_text=label, row=i, col=1)
+    fig.update_xaxes(range=[0.5, 52.5], tickvals=[1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 52])
+    fig.update_xaxes(title_text="Minggu ISO 2025", row=2, col=1)
+    fig.update_layout(height=430, showlegend=False, margin=dict(l=5, r=10, t=10, b=8))
+    tampil(fig)
+
+    st.subheader("Distribusi potensi ikan")
+    minggu = st.selectbox("Minggu pada peta", kalender.minggu.tolist(),
+                          format_func=lambda m: f"Minggu {m} · s.d. {tgl(tanggal[m - 1])}")
+    peta = zona_w.merge(pola[pola.minggu == minggu], on="zona_id", how="left")
+    peta["kelas"] = kelas_potensi(peta.sst, peta.chl)
+    kkp = muat_kkp(KKP_CSV)
+    r = peta.loc[peta.zona_id == pilihan].iloc[0]
+    st.markdown(f"**{pilihan} · minggu {minggu}**")
+    st.write(f"SST {num(r.sst, 2)} °C · Klorofil-a {num(r.chl, 3)} mg/m³ · "
+             f"Potensi: {KELAS_NAMA[int(r.kelas)]}")
+    if wpp not in kkp:
+        st.info("Data tangkapan KKP untuk WPP ini belum tersedia untuk mencocokkan jenis ikan.")
+    elif r.kelas == 0:
+        st.caption("Data historis belum cukup untuk mencocokkan jenis ikan.")
+    else:
+        cocok = ikan_cocok(kkp, wpp, r.sst, r.chl)
+        st.write("Jenis ikan yang sesuai: " + (", ".join(c["nama"] for c in cocok)
+                 if cocok else "tidak ada yang memenuhi kisaran pada daftar ikan utama WPP ini."))
+    legenda = "".join(f'<span class="chip" style="background:{KELAS_WARNA[k]}">{KELAS_NAMA[k]}</span>'
+                      for k in (3, 2, 1, 0))
+    st.markdown(legenda, unsafe_allow_html=True)
+    tampil(buat_peta(peta, buat_geojson(zona_w), "potensi", zona_w, kkp, None))
+    st.caption("Pilih sel peta untuk melihat perkiraan jenis ikan berdasarkan pola historis "
+               "dan kisaran SST/klorofil-a ikan utama WPP. Kehadiran ikan pada 2025 memerlukan pengamatan.")
+
+
 def main():
-    st.set_page_config(page_title="Prakiraan Laut untuk Nelayan",
+    st.set_page_config(page_title="Prakiraan Laut untuk Nelayan", page_icon="🎣",
                        layout="centered", initial_sidebar_state="collapsed")
     st.markdown(CSS, unsafe_allow_html=True)
-    st.title("Prakiraan Kondisi Laut")
-    st.caption("Prakiraan potensi daerah tangkapan 1–4 minggu ke depan dari suhu laut (SST) dan klorofil-a.")
+    st.title("🎣 Prakiraan Kondisi Laut")
+    mode = st.radio("Tampilan", ["Prakiraan 1–4 minggu", "Pola mingguan 2025"], horizontal=True)
+    if mode == "Pola mingguan 2025":
+        tampil_pola_mingguan()
+        return
+    st.caption("Perkiraan potensi daerah tangkapan 1–4 minggu ke depan dari suhu laut (SST) dan klorofil-a.")
 
-    # ---- data ----
     data, model_dipakai = {}, {}
     for var, p in (("sst", SST_PATH), ("chla", CHLA_PATH)):
         f = _cari_csv(p)
@@ -375,14 +430,10 @@ def main():
     allp = sst.merge(chl, on=["zona_id", "tanggal_terbit", "horizon"], how="outer")
     allp["target_date"] = allp["target_date"].fillna(allp["target_date_c"])
 
-    # ---- kontrol (di halaman, bukan sidebar, supaya mudah di HP) ----
     wpp_ada = sorted(zona.wpp.unique())
     wpp_sel = st.selectbox("Wilayah", wpp_ada, format_func=lambda w: NAMA_WPP.get(w, f"WPP {w}"))
     tanggal = sorted(allp["tanggal_terbit"].dropna().unique(), reverse=True)
 
-    # Horizon apa saja yang tersedia untuk tiap tanggal terbit. Di data holdout, minggu terbit paling
-    # baru biasanya cuma punya +1 minggu (target +2..+4 sudah lewat akhir data), jadi default
-    # dipilih minggu terbaru yang horizon +1..+4-nya LENGKAP.
     cover = {pd.Timestamp(t): sorted(int(h) for h in g["horizon"].dropna().unique())
              for t, g in allp.dropna(subset=["tanggal_terbit"]).groupby("tanggal_terbit")}
     idx0 = next((i for i, d in enumerate(tanggal) if len(cover.get(pd.Timestamp(d), [])) >= HORIZON_MAKS), 0)
@@ -413,15 +464,13 @@ def main():
     lo, hi = np.nanpercentile(data["sst"]["nilai"], [1, 99])
     rng_sst = (math.floor(lo * 2) / 2, math.ceil(hi * 2) / 2)
 
-    # ---- ringkasan ----
     n = len(sub)
     cnt = sub["kelas"].value_counts()
     chips = "".join(f'<span class="chip" style="background:{KELAS_WARNA[k]}">'
                     f'{KELAS_NAMA[k]}: {int(cnt.get(k, 0))} zona ({cnt.get(k, 0) / n:.0%})</span>' for k in (3, 2, 1))
     st.markdown(chips, unsafe_allow_html=True)
 
-    # ---- peta ----
-    tab_p, tab_s, tab_c = st.tabs(["Potensi", "Suhu laut", "Klorofil-a"])
+    tab_p, tab_s, tab_c = st.tabs(["🎣 Potensi", "🌡️ Suhu laut", "🌿 Klorofil-a"])
     with tab_p:
         legenda = "".join(f'<span class="chip" style="background:{KELAS_WARNA[k]}">{KELAS_NAMA[k]}</span>'
                           for k in (3, 2, 1, 0))
@@ -441,7 +490,6 @@ def main():
         tampil(buat_peta(sub, geo, "chla", zona_w, kkp, rng_sst))
         st.caption("Merah = klorofil-a tinggi (perairan subur) · Biru = rendah.")
 
-    # ---- cek data ----
     with st.expander("Cek data (jumlah baris per horizon)"):
         cek = pd.DataFrame({"SST": data["sst"].groupby("horizon").size(),
                             "Klorofil-a": data["chla"].groupby("horizon").size()})
@@ -451,7 +499,6 @@ def main():
         st.caption("Kalau +2 s.d. +4 minggu bernilai 0, file CSV memang belum memuat horizon itu "
                    "(perlu diekspor ulang dari notebook model).")
 
-    # ---- keterangan ----
     with st.expander("Tentang peta ini"):
         st.markdown(
             "**Cara klasifikasi potensi** (skor SST + skor Klorofil-a, dari ambang pada paper):\n\n"
