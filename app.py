@@ -22,6 +22,7 @@ UKURAN_SEL = 0.5
 COORD_CSV = None                 
 
 HORIZON_MAKS = 4
+TAHUN_POLA = (2019, 2024)      # tahun historis untuk pola mingguan
 NAMA_WPP = {
     712: "WPP-RI-712",
     713: "WPP-RI-713",
@@ -296,19 +297,19 @@ def muat_pola_mingguan(sumber, versi_file=None):
     tanggal = pd.to_datetime(df["week"], errors="coerce", format="mixed")
     akhir = tanggal.dt.to_period("W-SUN").dt.end_time.dt.normalize()
     df = df.assign(akhir=akhir).dropna(subset=["akhir", "zona_id"])
-    df = df[df.akhir.dt.year.between(2014, 2024)].copy()
+    df = df[df.akhir.dt.year.between(TAHUN_POLA[0], TAHUN_POLA[1])].copy()
     df["zona_id"] = df.zona_id.str.strip()
     df = df[df.zona_id.ne("")].drop_duplicates(["zona_id", "akhir"], keep="last")
     iso = df.akhir.dt.isocalendar()
     df["tahun"] = iso.year.astype(int)
     df["minggu"] = iso.week.astype(int)
-    df = df[df.tahun.between(2014, 2024)]
+    df = df[df.tahun.between(TAHUN_POLA[0], TAHUN_POLA[1])]
     for var in ("sst", "chl"):
         df[var] = pd.to_numeric(df[var].astype("string").str.replace(",", ".", regex=False),
                                 errors="coerce").astype(float)
         df.loc[~np.isfinite(df[var]), var] = np.nan
     df.loc[df.chl < 0, "chl"] = np.nan
-    bobot = df.tahun - 2013
+    bobot = df.tahun - (TAHUN_POLA[0] - 1)
     for var in ("sst", "chl"):
         df["jumlah_" + var] = df[var] * bobot
         df["bobot_" + var] = bobot.where(df[var].notna(), 0)
@@ -320,16 +321,16 @@ def muat_pola_mingguan(sumber, versi_file=None):
     return hasil[["zona_id", "minggu", "sst", "chl", "n_sst", "n_chl"]]
 
 
-def tampil_pola_mingguan():
+def tampil_pola_mingguan(wpp):
     st.subheader("Pola mingguan SST dan klorofil-a 2025")
-    st.caption("Setiap titik merangkum minggu ISO yang sama pada 2014–2024 di satu sub-zona. "
-               "Bobot meningkat dari 1 untuk 2014 hingga 11 untuk 2024. Setiap variabel "
+    st.caption("Setiap titik merangkum minggu ISO yang sama pada 2019–2024 di satu sub-zona. "
+               "Bobot meningkat dari 1 untuk 2019 hingga 6 untuk 2024. Setiap variabel "
                "memakai sedikitnya dua tahun valid dan dibagi dengan jumlah bobot tahun yang terpakai.")
     path = _resolve(HISTORI_MINGGUAN_CSV)
     if path:
         sumber, versi = path, os.path.getmtime(path)
     else:
-        unggahan = st.file_uploader("Pilih CSV historis mingguan 2014–2024", type=["csv"],
+        unggahan = st.file_uploader("Pilih CSV historis mingguan 2019–2024", type=["csv"],
                                     help="Kolom: zona_id, week, sst_weekly_mean, chla_weekly_mean.")
         if unggahan is None:
             st.info(f"Gunakan {HISTORI_MINGGUAN_CSV} dari data latih mingguan, "
@@ -344,54 +345,29 @@ def tampil_pola_mingguan():
         return
 
     zona = muat_zona(tuple(sorted(pola.zona_id.unique())), COORD_CSV)
-    if zona.empty:
-        st.info("Tidak ada sub-zona dengan tanggal 2014–2024 dan koordinat yang dapat dipetakan.")
-        return
-    wpp = st.selectbox("Wilayah", sorted(zona.wpp.unique()), key="pola_wpp",
-                       format_func=lambda w: NAMA_WPP.get(w, f"WPP {w}"))
     zona_w = zona[zona.wpp == wpp]
-    pilihan = st.selectbox("Sub-zona untuk grafik", sorted(zona_w.zona_id))
+    if zona_w.empty:
+        st.info("Tidak ada data historis 2019–2024 untuk wilayah ini.")
+        return
+    pilihan = st.selectbox("Sub-zona untuk grafik", sorted(zona_w.zona_id), key="pola_zona")
     tanggal = pd.date_range("2025-01-01", "2025-12-31", freq="W-SUN")
     kalender = pd.DataFrame({"tanggal": tanggal, "minggu": tanggal.isocalendar().week.to_numpy(dtype=int)})
     seri = kalender.merge(pola[pola.zona_id == pilihan], how="left", on="minggu")
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.12)
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.14,
+                        subplot_titles=("SST (°C)", "Klorofil-a (mg/m³)"))
     for i, (var, label, warna) in enumerate([("sst", "SST (°C)", "#c05a21"),
                                              ("chl", "Klorofil-a (mg/m³)", "#13795b")], start=1):
         fig.add_trace(go.Scatter(x=seri.minggu, y=seri[var], name=label, mode="lines+markers",
                                  line=dict(color=warna), marker=dict(size=4), connectgaps=False,
+                                 cliponaxis=False,
                                  customdata=seri["n_" + var].fillna(0).astype(int),
                                  hovertemplate=f"Minggu %{{x}} · {label}: %{{y:.3f}}<br>"
                                                "%{customdata} tahun valid<extra></extra>"), row=i, col=1)
-        fig.update_yaxes(title_text=label, row=i, col=1)
-    fig.update_xaxes(range=[0.5, 52.5], tickvals=[1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 52])
-    fig.update_xaxes(title_text="Minggu ISO 2025", row=2, col=1)
-    fig.update_layout(height=430, showlegend=False, margin=dict(l=5, r=10, t=10, b=8))
+    fig.update_xaxes(range=[0.5, 52.5], tickvals=[1, 9, 17, 25, 33, 41, 49], automargin=True)
+    fig.update_xaxes(title_text="Minggu ISO 2025", title_standoff=8, row=2, col=1)
+    fig.update_yaxes(automargin=True)
+    fig.update_layout(height=520, showlegend=False, margin=dict(l=55, r=20, t=40, b=60))
     tampil(fig)
-
-    st.subheader("Distribusi potensi ikan")
-    minggu = st.selectbox("Minggu pada peta", kalender.minggu.tolist(),
-                          format_func=lambda m: f"Minggu {m} · s.d. {tgl(tanggal[m - 1])}")
-    peta = zona_w.merge(pola[pola.minggu == minggu], on="zona_id", how="left")
-    peta["kelas"] = kelas_potensi(peta.sst, peta.chl)
-    kkp = muat_kkp(KKP_CSV)
-    r = peta.loc[peta.zona_id == pilihan].iloc[0]
-    st.markdown(f"**{pilihan} · minggu {minggu}**")
-    st.write(f"SST {num(r.sst, 2)} °C · Klorofil-a {num(r.chl, 3)} mg/m³ · "
-             f"Potensi: {KELAS_NAMA[int(r.kelas)]}")
-    if wpp not in kkp:
-        st.info("Data tangkapan KKP untuk WPP ini belum tersedia untuk mencocokkan jenis ikan.")
-    elif r.kelas == 0:
-        st.caption("Data historis belum cukup untuk mencocokkan jenis ikan.")
-    else:
-        cocok = ikan_cocok(kkp, wpp, r.sst, r.chl)
-        st.write("Jenis ikan yang sesuai: " + (", ".join(c["nama"] for c in cocok)
-                 if cocok else "tidak ada yang memenuhi kisaran pada daftar ikan utama WPP ini."))
-    legenda = "".join(f'<span class="chip" style="background:{KELAS_WARNA[k]}">{KELAS_NAMA[k]}</span>'
-                      for k in (3, 2, 1, 0))
-    st.markdown(legenda, unsafe_allow_html=True)
-    tampil(buat_peta(peta, buat_geojson(zona_w), "potensi", zona_w, kkp, None))
-    st.caption("Pilih sel peta untuk melihat perkiraan jenis ikan berdasarkan pola historis "
-               "dan kisaran SST/klorofil-a ikan utama WPP. Kehadiran ikan pada 2025 memerlukan pengamatan.")
 
 
 def main():
@@ -399,11 +375,6 @@ def main():
                        layout="centered", initial_sidebar_state="collapsed")
     st.markdown(CSS, unsafe_allow_html=True)
     st.title("🎣 Prakiraan Kondisi Laut")
-    mode = st.radio("Tampilan", ["Prakiraan 1–4 minggu", "Pola mingguan 2025"], horizontal=True)
-    if mode == "Pola mingguan 2025":
-        tampil_pola_mingguan()
-        return
-    st.caption("Perkiraan potensi daerah tangkapan 1–4 minggu ke depan dari suhu laut (SST) dan klorofil-a.")
 
     data, model_dipakai = {}, {}
     for var, p in (("sst", SST_PATH), ("chla", CHLA_PATH)):
@@ -431,7 +402,14 @@ def main():
     allp["target_date"] = allp["target_date"].fillna(allp["target_date_c"])
 
     wpp_ada = sorted(zona.wpp.unique())
-    wpp_sel = st.selectbox("Wilayah", wpp_ada, format_func=lambda w: NAMA_WPP.get(w, f"WPP {w}"))
+    wpp_sel = st.selectbox("Wilayah", wpp_ada, key="wpp",
+                           format_func=lambda w: NAMA_WPP.get(w, f"WPP {w}"))
+
+    tampil_pola_mingguan(wpp_sel)
+
+    st.divider()
+    st.subheader("Prakiraan 1–4 minggu")
+    st.caption("Perkiraan potensi daerah tangkapan 1–4 minggu ke depan dari suhu laut (SST) dan klorofil-a.")
     tanggal = sorted(allp["tanggal_terbit"].dropna().unique(), reverse=True)
 
     cover = {pd.Timestamp(t): sorted(int(h) for h in g["horizon"].dropna().unique())
