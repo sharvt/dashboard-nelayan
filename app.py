@@ -361,10 +361,9 @@ def tampil_pola_mingguan(wpp):
                                  line=dict(color=warna), marker=dict(size=4), connectgaps=False,
                                  cliponaxis=False,
                                  customdata=seri["n_" + var].fillna(0).astype(int),
-                                 hovertemplate=f"Minggu %{{x}} · {label}: %{{y:.3f}}<br>"
-                                               "%{customdata} tahun valid<extra></extra>"), row=i, col=1)
+                                 hovertemplate=f"Minggu %{{x}} · {label}: %{{y:.3f}}<br>"), row=i, col=1)
     fig.update_xaxes(range=[0.5, 52.5], tickvals=[1, 9, 17, 25, 33, 41, 49], automargin=True)
-    fig.update_xaxes(title_text="Minggu ISO 2025", title_standoff=8, row=2, col=1)
+    fig.update_xaxes(title_text="Minggu di 2025", title_standoff=8, row=2, col=1)
     fig.update_yaxes(automargin=True)
     fig.update_layout(height=520, showlegend=False, margin=dict(l=55, r=20, t=40, b=60))
     tampil(fig)
