@@ -13,7 +13,7 @@ import streamlit as st
 SST_PATH  = r"prediksi_holdout_2025_arimax_mingguan_FULL.csv"      
 CHLA_PATH = r"prediksi_holdout_2025_xgboost_mingguan_log_FULL.csv"    
 
-HISTORI_MINGGUAN_CSV = "weekly_timeseries_subzona_saring.csv"
+HISTORI_MINGGUAN_CSV = "weekly_timeseries_subzona_saring(1).csv"
 
 KKP_CSV = "Data KKP Hasil Tangkap Tahunan 2019-2024 - Copy.csv"
 
